@@ -29,6 +29,8 @@ export const ANTIGRAVITY_AUTH_STDOUT_PREFIX =
 export const ANTIGRAVITY_AUTH_BROWSER_MARKER = "__T3_ANTIGRAVITY_AUTH_URL__";
 export const ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to Antigravity in Settings before you continue.";
+export const ANTIGRAVITY_GATEWAY_CONFIG_REQUIRED_MESSAGE =
+  "Antigravity Gateway mode requires an enabled gateway with a url in ~/.gemini/config/config.json.";
 
 const maxAuthorizationUrlLength = 16_384;
 const maxBrowserHelperLineLength =
@@ -49,6 +51,14 @@ const ProfileSettingsFile = Schema.Struct({
   ),
 });
 const encodeProfileSettings = Schema.encodeSync(Schema.fromJsonString(ProfileSettingsFile));
+const JsonObject = Schema.Record(Schema.String, Schema.Unknown);
+const decodeJsonObject = Schema.decodeUnknownOption(Schema.fromJsonString(JsonObject));
+const encodeJsonObject = Schema.encodeSync(Schema.fromJsonString(JsonObject));
+const GatewayConfigSection = Schema.Struct({
+  enabled: Schema.optional(Schema.Boolean),
+  url: Schema.optional(Schema.String),
+});
+const decodeGatewayConfigSection = Schema.decodeUnknownOption(GatewayConfigSection);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpTransportError = Schema.is(AcpErrors.AcpTransportError);
 
@@ -108,6 +118,16 @@ export function antigravityAuthUsesBrowser(authMethod: AntigravityAuthMethod): b
   return authMethod === "oauth-personal" || authMethod === "oauth-business";
 }
 
+/**
+ * Antigravity's ACP protocol authenticates Gateway profiles through the consumer (`mode=ccpa`)
+ * method, where `ChainedAuth` resolves the `gateway` section in `<gemini-dir>/config/config.json`.
+ */
+export function antigravityAcpAuthMethod(
+  authMethod: AntigravityAuthMethod,
+): Exclude<AntigravityAuthMethod, "gateway"> {
+  return authMethod === "gateway" ? "oauth-personal" : authMethod;
+}
+
 export function antigravityAuthLabel(authMethod: AntigravityAuthMethod): string {
   switch (authMethod) {
     case "oauth-personal":
@@ -118,12 +138,15 @@ export function antigravityAuthLabel(authMethod: AntigravityAuthMethod): string 
       return "Gemini API key";
     case "agent-platform":
       return "Agent Platform";
+    case "gateway":
+      return "Gateway";
   }
 }
 
 export function antigravityAuthConfigIssue(auth: AntigravityAuthConfig): string | null {
   switch (auth.authMethod) {
     case "oauth-personal":
+    case "gateway":
       return null;
     case "oauth-business":
       return auth.gcpProject && auth.gcpLocation
@@ -148,7 +171,7 @@ function antigravityProfileSettings(auth: AntigravityAuthConfig): string {
     ...(auth.gcpLocation ? { location: auth.gcpLocation } : {}),
   };
   return `${encodeProfileSettings({
-    auth: { type: auth.authMethod },
+    auth: { type: antigravityAcpAuthMethod(auth.authMethod) },
     ...(Object.keys(gcp).length > 0 ? { gcp } : {}),
   })}\n`;
 }
@@ -225,7 +248,8 @@ function antigravityEnvironment(
       : {}),
     // The 1.5 CLI ignores AGY_ACP_FORCE_FILE_STORAGE and keeps Google sign-ins in one OS keyring
     // entry for every profile, unless it believes it runs over SSH. Sign-in then uses `--login`.
-    ...(auth.authMethod === "oauth-personal"
+    // Gateway profiles also set this so agy never falls back to an unrelated OS keyring sign-in.
+    ...(auth.authMethod === "oauth-personal" || auth.authMethod === "gateway"
       ? { SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }
       : {}),
     GEMINI_HOME: profile.geminiHome,
@@ -446,6 +470,69 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
   },
 );
 
+/**
+ * Syncs only the `gateway` section from `~/.gemini/config/config.json` into the isolated profile
+ * when Gateway mode is active, and strips it when another auth method is active.
+ */
+const syncAntigravityGatewayConfig = Effect.fn("syncAntigravityGatewayConfig")(function* (input: {
+  readonly profileDirectory: string;
+  readonly userHome: string;
+  readonly authMethod: AntigravityAuthMethod;
+}): Effect.fn.Return<void, AcpErrors.AcpTransportError, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const profileConfigPath = path.join(input.profileDirectory, "config", "config.json");
+  const readOptional = (file: string) =>
+    fs.readFileString(file).pipe(Effect.orElseSucceed((): string | undefined => undefined));
+
+  // Unlink before writing so a pre-existing symlink or hardlink never mutates the user's file.
+  const replaceProfileConfig = Effect.fn("replaceProfileConfig")(
+    function* (contents: string | undefined) {
+      yield* fs.remove(profileConfigPath, { force: true }).pipe(Effect.ignore);
+      if (contents === undefined) return;
+      yield* fs.makeDirectory(path.dirname(profileConfigPath), { recursive: true });
+      yield* fs.writeFileString(profileConfigPath, contents);
+    },
+    Effect.mapError(() =>
+      authSupportError("The Antigravity gateway configuration could not be written."),
+    ),
+  );
+
+  const existingProfileText = yield* readOptional(profileConfigPath);
+  const existingProfileObject =
+    existingProfileText === undefined
+      ? undefined
+      : Option.getOrUndefined(decodeJsonObject(existingProfileText));
+
+  if (input.authMethod !== "gateway") {
+    if (existingProfileObject === undefined || !("gateway" in existingProfileObject)) {
+      return;
+    }
+    const { gateway: _removed, ...rest } = existingProfileObject;
+    yield* replaceProfileConfig(
+      Object.keys(rest).length === 0 ? undefined : `${encodeJsonObject(rest)}\n`,
+    );
+    return;
+  }
+
+  const userConfigPath = path.join(input.userHome, ".gemini", "config", "config.json");
+  const userConfigText = yield* readOptional(userConfigPath);
+  const userConfigObject =
+    userConfigText === undefined
+      ? undefined
+      : Option.getOrUndefined(decodeJsonObject(userConfigText));
+  const rawGateway = userConfigObject?.gateway;
+  const parsedGateway = Option.getOrUndefined(decodeGatewayConfigSection(rawGateway));
+  if (parsedGateway === undefined || parsedGateway.enabled !== true || !parsedGateway.url?.trim()) {
+    return yield* authSupportError(ANTIGRAVITY_GATEWAY_CONFIG_REQUIRED_MESSAGE);
+  }
+  const nextProfileObject = {
+    ...existingProfileObject,
+    gateway: rawGateway,
+  };
+  yield* replaceProfileConfig(`${encodeJsonObject(nextProfileObject)}\n`);
+});
+
 export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
   readonly profileDirectory: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
@@ -573,6 +660,11 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
   }
+  yield* syncAntigravityGatewayConfig({
+    profileDirectory: geminiHome,
+    userHome,
+    authMethod: auth.authMethod,
+  });
   return profile;
 });
 

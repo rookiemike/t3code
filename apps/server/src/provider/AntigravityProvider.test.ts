@@ -299,6 +299,7 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         { type: "oauth-business", label: "Gemini Enterprise" },
         { type: "gemini-api-key", label: "Gemini API key" },
         { type: "agent-platform", label: "Agent Platform" },
+        { type: "gateway", label: "Gateway" },
       ]) {
         const harness = yield* makeHarness(auth ? { auth } : {});
         expect(yield* harness.provider.snapshot.getSnapshot).toMatchObject({
@@ -315,7 +316,9 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
           version: "1.5.12",
           auth: { status: "unknown", ...(auth ? { type: auth.type } : {}) },
           message:
-            auth?.type === "gemini-api-key" || auth?.type === "agent-platform"
+            auth?.type === "gemini-api-key" ||
+            auth?.type === "agent-platform" ||
+            auth?.type === "gateway"
               ? `Antigravity is installed. Connect with ${auth.label} to load models.`
               : "Antigravity is installed. Google account access is not checked yet.",
           models: [],

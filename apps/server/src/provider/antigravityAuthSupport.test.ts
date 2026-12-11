@@ -13,9 +13,14 @@ import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
   ANTIGRAVITY_AUTH_BROWSER_MARKER,
   ANTIGRAVITY_AUTH_STDOUT_PREFIX,
+  ANTIGRAVITY_GATEWAY_CONFIG_REQUIRED_MESSAGE,
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
   type AntigravityAuthConfig,
   type AntigravityProfile,
+  antigravityAcpAuthMethod,
+  antigravityAuthConfigIssue,
+  antigravityAuthLabel,
+  antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
@@ -145,6 +150,27 @@ describe("Antigravity process environment", () => {
       spawnFor({ authMethod: "oauth-personal", apiKey: "", gcpProject: "", gcpLocation: "" })
         .SSH_CONNECTION,
     ).toBe("127.0.0.1 0 127.0.0.1 0");
+
+    const gateway = spawnFor({
+      authMethod: "gateway",
+      apiKey: "ignored",
+      gcpProject: "ignored",
+      gcpLocation: "ignored",
+    });
+    expect(gateway.GEMINI_API_KEY).toBeUndefined();
+    expect(gateway.GOOGLE_API_KEY).toBeUndefined();
+    expect(gateway.SSH_CONNECTION).toBe("127.0.0.1 0 127.0.0.1 0");
+    expect(antigravityAcpAuthMethod("gateway")).toBe("oauth-personal");
+    expect(antigravityAuthUsesBrowser("gateway")).toBe(false);
+    expect(antigravityAuthLabel("gateway")).toBe("Gateway");
+    expect(
+      antigravityAuthConfigIssue({
+        authMethod: "gateway",
+        apiKey: "",
+        gcpProject: "",
+        gcpLocation: "",
+      }),
+    ).toBeNull();
   });
 });
 
@@ -573,6 +599,75 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       yield* prepareAntigravityProfile({ profileDirectory: temporaryDirectory });
       expect(decodeJson(yield* fs.readFileString(settingsPath))).toEqual({
         auth: { type: "oauth-personal" },
+      });
+    }),
+  );
+
+  it.effect("syncs only the gateway block in gateway mode and strips it when switching away", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+      const userHome = path.join(temporaryDirectory, "home");
+      const profileDirectory = path.join(temporaryDirectory, "profile");
+      const userConfigPath = path.join(userHome, ".gemini", "config", "config.json");
+      const profileConfigPath = path.join(profileDirectory, "config", "config.json");
+      const gatewayAuth: AntigravityAuthConfig = {
+        authMethod: "gateway",
+        apiKey: "",
+        gcpProject: "",
+        gcpLocation: "",
+      };
+
+      const missingFailure = yield* prepareAntigravityProfile({
+        profileDirectory,
+        userHome,
+        auth: gatewayAuth,
+      }).pipe(Effect.result);
+      expect(Result.isFailure(missingFailure)).toBe(true);
+      if (Result.isFailure(missingFailure)) {
+        expect(missingFailure.failure.detail).toBe(ANTIGRAVITY_GATEWAY_CONFIG_REQUIRED_MESSAGE);
+      }
+
+      yield* fs.makeDirectory(path.dirname(userConfigPath), { recursive: true });
+      yield* fs.writeFileString(
+        userConfigPath,
+        encodeUnknownJson({
+          gateway: {
+            enabled: true,
+            url: "http://127.0.0.1:15721/agy",
+            apiKey: "gateway-secret",
+            wireProtocol: "genai",
+          },
+          plugins: { swarm: { enabled: true } },
+        }),
+      );
+      yield* fs.makeDirectory(path.dirname(profileConfigPath), { recursive: true });
+      yield* fs.writeFileString(profileConfigPath, encodeUnknownJson({ profileOnly: true }));
+
+      const profile = yield* prepareAntigravityProfile({
+        profileDirectory,
+        userHome,
+        auth: gatewayAuth,
+      });
+      expect(
+        decodeJson(yield* fs.readFileString(path.join(profile.acpDirectory, "settings.json"))),
+      ).toEqual({
+        auth: { type: "oauth-personal" },
+      });
+      expect(decodeJson(yield* fs.readFileString(profileConfigPath))).toEqual({
+        profileOnly: true,
+        gateway: {
+          enabled: true,
+          url: "http://127.0.0.1:15721/agy",
+          apiKey: "gateway-secret",
+          wireProtocol: "genai",
+        },
+      });
+
+      yield* prepareAntigravityProfile({ profileDirectory, userHome });
+      expect(decodeJson(yield* fs.readFileString(profileConfigPath))).toEqual({
+        profileOnly: true,
       });
     }),
   );
